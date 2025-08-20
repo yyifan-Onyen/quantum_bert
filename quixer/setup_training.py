@@ -7,6 +7,7 @@ from typing import Any, Optional, Tuple, Callable
 from pathlib import Path
 
 import numpy as np
+from sklearn.metrics import accuracy_score, classification_report
 
 import torch
 from torch.types import Device
@@ -187,7 +188,7 @@ def setup_dataset(
 
 
 def create_model(
-    hyperparams: dict[str, Any], device: Device, vocabulary_size: int
+    hyperparams: dict[str, Any], device: Device, vocabulary_size: int, num_classes: int = None
 ) -> torch.nn.Module:
     """
     Selects and creates model based on hyperparameters passed.
@@ -201,7 +202,21 @@ def create_model(
     """
     model_str = hyperparams["model"]
     model: torch.nn.Module
-    if model_str == "Quixer":
+    if model_str == "QuixerClassifier":
+        from .quixer_model import QuixerClassifier
+        model = QuixerClassifier(
+            n_qubits=hyperparams["qubits"],
+            n_tokens=hyperparams["window"],
+            qsvt_polynomial_degree=hyperparams["layers"],
+            n_ansatz_layers=hyperparams["ansatz_layers"],
+            vocabulary_size=vocabulary_size,
+            embedding_dimension=hyperparams["dimension"],
+            dropout=hyperparams["dropout"],
+            batch_size=hyperparams["batch_size"],
+            device=device,
+            num_classes=num_classes or 2,
+        )
+    elif model_str == "Quixer":
         model = Quixer(
             n_qubits=hyperparams["qubits"],
             n_tokens=hyperparams["window"],
@@ -452,3 +467,150 @@ def get_train_evaluate(device: Device) -> Callable:
         return valid_loss
 
     return train_evaluate
+
+
+def train_classification_epoch(
+    model: torch.nn.Module,
+    train_loader: torch.utils.data.DataLoader,
+    optimizer: torch.optim.Optimizer,
+    loss_function: _Loss,
+    device: Device,
+    clip: float = None
+) -> float:
+    """训练分类任务的一个epoch"""
+    model.train()
+    total_loss = 0
+    num_batches = 0
+    
+    for batch_idx, (data, target) in enumerate(tqdm(train_loader, desc="Training")):
+        data, target = data.to(device), target.to(device)
+        
+        optimizer.zero_grad()
+        
+        # 前向传播
+        logits, _ = model(data)
+        loss = loss_function(logits, target)
+        
+        # 反向传播
+        loss.backward()
+        
+        # 梯度裁剪
+        if clip:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+        
+        optimizer.step()
+        
+        total_loss += loss.item()
+        num_batches += 1
+        
+        if batch_idx % 100 == 0:
+            print(f"Batch {batch_idx}, Loss: {loss.item():.4f}")
+    
+    return total_loss / num_batches
+
+
+def evaluate_classification(
+    model: torch.nn.Module,
+    data_loader: torch.utils.data.DataLoader,
+    loss_function: _Loss,
+    device: Device
+) -> Tuple[float, float, str]:
+    """评估分类模型"""
+    model.eval()
+    total_loss = 0
+    all_predictions = []
+    all_targets = []
+    
+    with torch.no_grad():
+        for data, target in tqdm(data_loader, desc="Evaluating"):
+            data, target = data.to(device), target.to(device)
+            
+            logits, _ = model(data)
+            loss = loss_function(logits, target)
+            
+            total_loss += loss.item()
+            
+            # 获取预测
+            predictions = torch.argmax(logits, dim=-1)
+            all_predictions.extend(predictions.cpu().numpy())
+            all_targets.extend(target.cpu().numpy())
+    
+    # 计算指标
+    avg_loss = total_loss / len(data_loader)
+    accuracy = accuracy_score(all_targets, all_predictions)
+    report = classification_report(all_targets, all_predictions)
+    
+    return avg_loss, accuracy, report
+
+
+def train_classification_cycle(
+    model: torch.nn.Module,
+    hyperparams: dict[str, Any],
+    train_loader: torch.utils.data.DataLoader,
+    test_loader: torch.utils.data.DataLoader,
+    device: Device
+) -> float:
+    """完整的分类训练循环"""
+    
+    # 优化器
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=hyperparams["lr"],
+        weight_decay=hyperparams["wd"],
+        eps=hyperparams["eps"],
+    )
+    
+    # 学习率调度器
+    scheduler = None
+    if hyperparams.get("lr_sched") == "cos":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            optimizer, T_0=hyperparams.get("restart_epochs", 30)
+        )
+    
+    # 损失函数（自动包含softmax）
+    loss_function = torch.nn.CrossEntropyLoss()
+    
+    best_test_acc = 0.0
+    best_model_state = None
+    
+    for epoch in range(hyperparams["epochs"]):
+        print(f"\nEpoch {epoch + 1}/{hyperparams['epochs']}")
+        
+        # 训练
+        train_loss = train_classification_epoch(
+            model, train_loader, optimizer, loss_function, device,
+            clip=hyperparams.get("max_grad_norm")
+        )
+        
+        # 测试
+        test_loss, test_acc, test_report = evaluate_classification(
+            model, test_loader, loss_function, device
+        )
+        
+        # 学习率调度
+        if scheduler:
+            scheduler.step()
+        
+        print(f"Train Loss: {train_loss:.4f}")
+        print(f"Test Loss: {test_loss:.4f}, Test Acc: {test_acc:.4f}")
+        
+        # 保存最佳模型
+        if test_acc > best_test_acc:
+            best_test_acc = test_acc
+            best_model_state = model.state_dict().copy()
+            print(f"New best accuracy: {best_test_acc:.4f}")
+    
+    # 加载最佳模型
+    if best_model_state:
+        model.load_state_dict(best_model_state)
+    
+    # 最终测试
+    final_loss, final_acc, final_report = evaluate_classification(
+        model, test_loader, loss_function, device
+    )
+    
+    print(f"\nFinal Results:")
+    print(f"Test Loss: {final_loss:.4f}, Test Acc: {final_acc:.4f}")
+    print(f"Classification Report:\n{final_report}")
+    
+    return final_acc

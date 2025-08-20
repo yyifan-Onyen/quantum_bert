@@ -348,3 +348,33 @@ class Quixer(torch.nn.Module):
         final_probabilities = torch.linalg.vector_norm(qsvt_lcu_state, dim=-1)
 
         return output_logits, torch.mean(final_probabilities)
+
+
+class QuixerClassifier(Quixer):
+    """分类任务版本的Quixer模型"""
+    
+    def __init__(self, *args, num_classes=2, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.num_classes = num_classes
+        
+        # 替换输出层为分类头
+        self.output_feedforward = torch.nn.Sequential(
+            torch.nn.Linear(self.nr_of_measurements, self.embedding_dimension),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(0.1),
+            torch.nn.Linear(self.embedding_dimension, self.embedding_dimension // 2),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(0.1),
+            torch.nn.Linear(self.embedding_dimension // 2, num_classes),
+            # 注意：不添加softmax，CrossEntropyLoss会自动处理
+        )
+    
+    def predict_proba(self, x):
+        """返回softmax概率"""
+        logits, _ = self.forward(x)
+        return torch.nn.functional.softmax(logits, dim=-1)
+    
+    def predict(self, x):
+        """返回预测类别"""
+        logits, _ = self.forward(x)
+        return torch.argmax(logits, dim=-1)
